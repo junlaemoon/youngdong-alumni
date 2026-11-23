@@ -1099,6 +1099,7 @@ function recordReader(type, id){
   rd[rk] = 1;
   const ks = Object.keys(rd); if(ks.length > 800) ks.slice(0, ks.length - 800).forEach(k => delete rd[k]);
   try{ localStorage.setItem('rc_readers', JSON.stringify(rd)); }catch(e){}
+  delete _readersCache[key];
   db.collection('viewCounts').doc(key).set({ type, itemId: id, readers: { [me.id]: Date.now() } }, { merge: true }).catch(()=>{});
 }
 // 목록에 전문이 펼쳐진 카드용: 관리자에게만 보이는 '👁 N명이 읽었습니다' 줄
@@ -1106,14 +1107,29 @@ function readersBarInline(type, id){
   if(!isAdmin()) return '';
   return `<div class="readers-bar" data-type="${type}" data-id="${id}" onclick="openReadersModal('${type}','${id}')" style="margin:0 0 10px; padding:8px 12px; background:#F3F6FB; border-radius:10px; font-size:13px; cursor:pointer; display:flex; justify-content:space-between; align-items:center;"><span>👁 <b class="readers-n" style="color:#15803D;">…</b>명이 읽었습니다</span><span style="color:#6B7280;">›</span></div>`;
 }
+// 목록 카드용 작은 조회 표시(👁 N): 관리자에게만 보이고, 누르면 읽은/안 읽은 회원 목록
+function readersChip(type, id){
+  if(!isAdmin()) return '';
+  return `<span class="readers-chip" data-type="${type}" data-id="${id}" onclick="event.stopPropagation(); openReadersModal('${type}','${id}')" title="읽은 멤버 보기" style="display:inline-flex; align-items:center; gap:3px; padding:1px 8px; margin-left:6px; background:#F3F6FB; border-radius:999px; font-size:11px; color:#15803D; font-weight:700; cursor:pointer; white-space:nowrap;">👁 <b class="readers-n">…</b></span>`;
+}
+const _readersCache = {};
 async function fillReadersBars(){
-  const bars = [...document.querySelectorAll('.readers-bar[data-type]')];
-  for(const el of bars){
+  const els = [...document.querySelectorAll('.readers-bar[data-type], .readers-chip[data-type]')];
+  const pending = [];
+  for(const el of els){
+    const key = el.getAttribute('data-type') + '_' + el.getAttribute('data-id');
+    const t = el.querySelector('.readers-n'); if(!t) continue;
+    const c = _readersCache[key];
+    if(c && Date.now() - c.at < 60000){ t.textContent = c.n; continue; }
+    pending.push({ el, key, t });
+  }
+  for(const { key, t } of pending){
     try{
-      const d = await db.collection('viewCounts').doc(el.getAttribute('data-type') + '_' + el.getAttribute('data-id')).get();
+      const d = await db.collection('viewCounts').doc(key).get();
       const n = d.exists ? Object.keys((d.data().readers) || {}).length : 0;
-      const t = el.querySelector('.readers-n'); if(t) t.textContent = n;
-    }catch(e){ const t = el.querySelector('.readers-n'); if(t) t.textContent = '?'; }
+      _readersCache[key] = { n, at: Date.now() };
+      t.textContent = n;
+    }catch(e){ t.textContent = '?'; }
   }
 }
 
@@ -2777,7 +2793,7 @@ function dealCardHtml(d){
         <div style="display:flex; justify-content:space-between; gap:6px;"><h3 style="margin:0; font-size:15px;">${esc(d.title)}</h3>${badge}</div>
         <div class="meetup-meta" style="margin:2px 0;">${esc(d.company)} · ${esc(d.ownerName||'')}${d.ownerBatch ? ` (${esc(String(d.ownerBatch))}회)` : ''}</div>
         ${d.price ? `<div style="font-weight:800; font-size:14px;">${esc(d.price)}</div>` : ''}
-        <div class="req-sub">참여 ${st.n}${d.minCount ? ` / 최소 ${d.minCount}` : ''}명${d.deadline ? ` · ~${fmtDateKR(d.deadline)}` : ''}</div>
+        <div class="req-sub">참여 ${st.n}${d.minCount ? ` / 최소 ${d.minCount}` : ''}명${d.deadline ? ` · ~${fmtDateKR(d.deadline)}` : ''}${readersChip('deal', d.id)}</div>
       </div>
     </div>`;
 }
@@ -4763,7 +4779,7 @@ function meetupCardCompact(mt){
       ${mt.image ? `<img src="${mt.image}" style="width:56px;height:56px;border-radius:10px;object-fit:cover;flex-shrink:0;">` : `<div style="width:56px;height:56px;border-radius:10px;background:#EDEFF3;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:20px;">${isPast ? '🏁' : '📅'}</div>`}
       <div style="min-width:0; flex:1;">
         <p class="meetup-title" style="margin:0 0 3px; font-size:13.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${mt.title}${mt.status==='pending' ? ' <span class="badge badge-full" style="font-size:9px;">심사중</span>' : ''}</p>
-        <p class="meetup-meta" style="margin:0;">${fmtDateKR(mt.date)} · ${mt.time}</p>
+        <p class="meetup-meta" style="margin:0;">${fmtDateKR(mt.date)} · ${mt.time}${readersChip('meetup', mt.id)}</p>
       </div>
     </div>
   `;
