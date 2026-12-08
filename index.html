@@ -210,6 +210,8 @@ main#app{padding:16px 16px 4px;}
 #previewPill{position:fixed; left:12px; bottom:12px; z-index:95; border:none; border-radius:999px; padding:7px 13px; font-size:12px; font-weight:700; background:rgba(22,36,28,.82); color:#fff; cursor:pointer; opacity:.85;}
 #previewPill:hover{opacity:1;}
 #toast-root{position:fixed; left:50%; transform:translateX(-50%); bottom:24px; z-index:80; display:flex; flex-direction:column; gap:8px; align-items:center;}
+.toast.undo{display:flex; align-items:center; gap:12px; padding:9px 10px 9px 18px;}
+.toast .toast-undo-btn{background:#fff; color:var(--ink); border:none; border-radius:20px; padding:6px 13px; font-size:12.5px; font-weight:800; cursor:pointer; font-family:inherit;}
 .toast{background:var(--ink); color:#fff; padding:11px 18px; border-radius:30px; font-size:13px; box-shadow:var(--shadow); animation:up .18s ease;}
 
 /* mypage */
@@ -573,6 +575,128 @@ function showToast(msg){
   el.textContent = msg;
   root.appendChild(el);
   setTimeout(()=>{ el.remove(); }, 2200);
+}
+// 삭제 직후 10초간 '되돌리기' 버튼이 붙은 알림. undoFn은 삭제를 취소(복원)하는 함수
+function showUndoToast(msg, undoFn){
+  const root = document.getElementById('toast-root');
+  const el = document.createElement('div');
+  el.className = 'toast undo';
+  const t = document.createElement('span'); t.textContent = msg;
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'toast-undo-btn'; b.textContent = '되돌리기';
+  let done = false;
+  b.onclick = async () => {
+    if(done) return; done = true; b.disabled = true; b.textContent = '복원 중…';
+    try{ await undoFn(); el.remove(); showToast('되돌렸어요'); }
+    catch(e){ console.error(e); el.remove(); showToast('되돌리지 못했어요. 다시 시도해주세요'); }
+  };
+  el.appendChild(t); el.appendChild(b); root.appendChild(el);
+  setTimeout(()=>{ if(!done) el.remove(); }, 10000);
+}
+// 목록(배열)에서 항목을 지우고, 되돌리면 원래 위치에 다시 끼워 넣는 도우미
+function arrRemoveKeep(arr, id){
+  const i = arr.findIndex(x => x.id === id);
+  if(i < 0) return null;
+  return { item: arr[i], index: i };
+}
+function arrRestore(arr, saved){
+  if(!saved || arr.some(x => x.id === saved.item.id)) return arr;
+  const c = arr.slice(); c.splice(Math.min(saved.index, c.length), 0, saved.item); return c;
+}
+/* ---------- 휴지통 · 강한 확인 ---------- */
+const TRASH_DAYS = 30;
+const TRASH_KIND = { notice:'공지', post:'소식', meetup:'모임', deal:'공동구매', member:'동문 계정', entry:'업체 등록' };
+// 중요한 삭제: 확인창 + '삭제' 직접 입력
+function confirmStrong(msg, word){
+  word = word || '삭제';
+  if(!confirm(msg)) return false;
+  const w = prompt(`정말 진행할까요?\n계속하려면 아래 칸에 '${word}'라고 입력해주세요.`);
+  if(w === null) return false;
+  if(w.trim() !== word){ showToast(`'${word}'를 정확히 입력해야 진행돼요`); return false; }
+  return true;
+}
+// 삭제 전에 내용 전체를 휴지통(trash)에 보관. 실패하면 삭제를 중단하도록 예외를 던져요
+async function moveToTrash(kind, label, payload){
+  const me = currentMember();
+  let json = JSON.stringify(payload);
+  if(json.length > 900000){
+    const c = JSON.parse(json);
+    if(c.item){ delete c.item.image; delete c.item.img; delete c.item.thumb; }
+    if(c.card) delete c.card.img;
+    c.note = '용량이 커서 사진은 보관하지 못했어요';
+    json = JSON.stringify(c);
+    if(json.length > 950000) throw new Error('too large');
+  }
+  const now = Date.now();
+  const ref = await db.collection('trash').add({ kind, label: String(label || '').slice(0, 120), payload: json, deletedAt: now, deletedBy: me ? me.name : '', expiresAt: now + TRASH_DAYS * 86400000 });
+  return ref.id;
+}
+function trashDel(tid){ if(tid) db.collection('trash').doc(tid).delete().catch(()=>{}); }
+function trashFail(e){ console.error(e); showToast('안전 보관에 실패해 삭제를 중단했어요. 잠시 후 다시 시도해주세요'); }
+
+async function openTrashModal(){
+  if(!isAdmin()) return;
+  openModal('🗑 휴지통', `<p class="helper" style="margin-top:0;">삭제된 공지·소식·모임·공동구매·동문 계정·업체 등록이 ${TRASH_DAYS}일간 보관돼요. 기간이 지나면 자동으로 사라져요.</p><div id="trashBody"><p class="helper">불러오는 중…</p></div>`, true);
+  let docs = [];
+  try{
+    const snap = await db.collection('trash').orderBy('deletedAt', 'desc').limit(100).get();
+    docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  }catch(e){
+    console.error(e);
+    const el = document.getElementById('trashBody'); if(el) el.innerHTML = '<p class="helper">휴지통을 불러오지 못했어요. (Firebase 규칙에 trash 항목이 게시됐는지 확인해주세요)</p>';
+    return;
+  }
+  const now = Date.now();
+  docs.filter(d => d.expiresAt && d.expiresAt < now).forEach(d => trashDel(d.id));
+  docs = docs.filter(d => !(d.expiresAt && d.expiresAt < now));
+  const el = document.getElementById('trashBody'); if(!el) return;
+  el.innerHTML = docs.length ? docs.map(d => {
+    const left = Math.max(0, Math.ceil((d.expiresAt - now) / 86400000));
+    return `<div class="card" style="margin-bottom:8px;">
+      <div style="font-size:12px; color:var(--ink-soft);">${esc(TRASH_KIND[d.kind] || d.kind)} · ${new Date(d.deletedAt).toLocaleString('ko-KR')} · ${esc(d.deletedBy || '')} 삭제 · ${left}일 남음</div>
+      <div style="font-weight:700; margin:4px 0 10px;">${esc(d.label || '(제목 없음)')}</div>
+      <div style="display:flex; gap:8px;"><button class="btn btn-accent btn-sm" onclick="restoreTrash('${d.id}')">↩ 복원</button><button class="btn btn-ghost btn-sm" style="color:#B42318;" onclick="purgeTrash('${d.id}')">완전 삭제</button></div>
+    </div>`;
+  }).join('') : '<div class="empty">휴지통이 비어 있어요</div>';
+}
+async function restoreTrash(tid){
+  if(!isAdmin()) return;
+  try{
+    const ref = db.collection('trash').doc(tid);
+    const snap = await ref.get();
+    if(!snap.exists){ showToast('이미 처리된 항목이에요'); openTrashModal(); return; }
+    const t = snap.data(); const p = JSON.parse(t.payload);
+    if(t.kind === 'notice'){ state.notices = arrRestore(state.notices, { item: p.item, index: 0 }); await saveNotices(); }
+    else if(t.kind === 'post'){ state.posts = arrRestore(state.posts, { item: p.item, index: 0 }); await savePosts(); }
+    else if(t.kind === 'meetup'){ state.meetups = arrRestore(state.meetups, { item: p.item, index: 0 }); await saveMeetups(); }
+    else if(t.kind === 'deal'){ state.deals = arrRestore(state.deals, { item: p.item, index: 0 }); await saveDeals(); }
+    else if(t.kind === 'member'){
+      state.members = arrRestore(state.members, { item: p.item, index: state.members.length });
+      state.meetups.forEach(mt => { if(p.parts && p.parts[mt.id]) mt.participants = (mt.participants || []).concat(p.parts[mt.id].filter(x => !(mt.participants || []).some(y => y.memberId === x.memberId))); });
+      await saveMembers(); await saveMeetups();
+    }
+    else if(t.kind === 'entry'){
+      await db.collection('noticeEntries').doc(p.item.id).set(p.item);
+      if(p.card) await db.collection('entryCards').doc(p.item.id).set(p.card);
+    } else { showToast('알 수 없는 항목이에요'); return; }
+    await ref.delete();
+    logActivity('휴지통 복원', t.label);
+    showToast('복원했어요');
+    renderAll(); openTrashModal();
+  }catch(e){ console.error(e); showToast('복원에 실패했어요. 다시 시도해주세요'); }
+}
+async function purgeTrash(tid){
+  if(!isAdmin()) return;
+  if(!confirmStrong('휴지통에서 완전히 지우면 다시는 복원할 수 없어요.\n정말 지울까요?', '삭제')) return;
+  try{ await db.collection('trash').doc(tid).delete(); showToast('완전히 삭제했어요'); openTrashModal(); }
+  catch(e){ console.error(e); showToast('삭제에 실패했어요'); }
+}
+
+// 문서 여러 개를 지우기 전에 내용을 읽어 두고, 되돌리면 그대로 다시 저장
+async function deleteDocsUndoable(refs, msg, afterUndo){
+  const snaps = [];
+  for(const r of refs){ try{ const d = await r.get(); if(d.exists) snaps.push({ ref: r, data: d.data() }); }catch(e){ console.error(e); } }
+  await Promise.all(snaps.map(x => x.ref.delete()));
+  showUndoToast(msg, async () => { await Promise.all(snaps.map(x => x.ref.set(x.data))); if(afterUndo) afterUndo(); });
 }
 
 /* ---------------------------------------------------------
@@ -1632,7 +1756,7 @@ function addTargetComment(type, id){
 }
 function deleteTargetComment(cid){
   if(!confirm('댓글을 삭제할까요?')) return;
-  db.collection('comments').doc(cid).delete().catch(e => { console.error(e); showToast('삭제에 실패했어요'); });
+  deleteDocsUndoable([db.collection('comments').doc(cid)], '댓글을 삭제했어요').catch(e => { console.error(e); showToast('삭제에 실패했어요'); });
 }
 
 function openActivityLogModal(){
@@ -1780,10 +1904,20 @@ function addNotice(title, content){
   closeModal();
   renderAll();
 }
-function deleteNotice(id){
-  state.notices = state.notices.filter(n => n.id !== id);
+async function deleteNotice(id){
+  if(!isAdmin()) return;
+  const saved = arrRemoveKeep(state.notices, id); if(!saved) return;
+  const n = saved.item;
+  if(!confirmStrong(`'${n.title}' 공지를 삭제할까요?\n\n· 이 공지에 연결된 회원 등록 명단(예: 사업체 명부)이 화면에서 보이지 않게 돼요.\n· 삭제해도 [관리자 메뉴 → 휴지통]에서 ${TRASH_DAYS}일간 복원할 수 있어요.`)) return;
+  let tid; try{ tid = await moveToTrash('notice', n.title, { item: n }); }catch(e){ trashFail(e); return; }
+  state.notices = state.notices.filter(x => x.id !== id);
   saveNotices();
-  renderAll();
+  logActivity('공지 삭제', n.title);
+  closeModal(); renderAll();
+  showUndoToast('공지를 삭제했어요', async () => {
+    state.notices = arrRestore(state.notices, saved);
+    await saveNotices(); trashDel(tid); logActivity('공지 삭제 되돌림', n.title); renderAll();
+  });
 }
 function openEditNoticeModal(id){
   const n = state.notices.find(x=>x.id===id);
@@ -1792,6 +1926,7 @@ function openEditNoticeModal(id){
     <div class="field"><label>제목</label><input id="editNoticeTitle" value="${n.title.replace(/"/g,'&quot;')}"></div>
     <div class="field"><label>내용</label>${richEditorHtml('editNoticeContent', richInitial(n), '')}</div>
     <button class="btn btn-accent btn-block" onclick="saveEditedNotice('${id}')">저장</button>
+    ${isAdmin() ? `<div style="margin-top:26px; padding-top:14px; border-top:1px dashed var(--line); text-align:center;"><button class="link-btn" style="color:#B42318;" onclick="deleteNotice('${id}')">⚠ 이 공지 삭제…</button></div>` : ''}
   `);
 }
 function saveEditedNotice(id){
@@ -1839,16 +1974,23 @@ function addMeetup(data){
   showToast(needsApproval ? '모임 등록 요청을 보냈어요. 관리자 승인 후 게시돼요.' : '모임을 등록했어요');
   renderAll();
 }
-function deleteMeetup(id){
+async function deleteMeetup(id){
   const mt0 = state.meetups.find(mt => mt.id === id); if(!mt0) return;
   const past = mt0.date < ymd(new Date());
-  if(!confirm(`'${mt0.title}' 모임을 삭제할까요?${past ? '\n지난 모임을 지우면 참석 기록과 연말 통계에서도 빠져요.' : '\n신청한 참가자 정보도 함께 지워져요.'}`)) return;
+  const np = (mt0.participants || []).length;
+  const msg = `'${mt0.title}' 모임을 삭제할까요?${past ? '\n지난 모임을 지우면 참석 기록과 연말 통계에서도 빠져요.' : '\n신청한 참가자 정보도 함께 지워져요.'}\n(삭제해도 관리자 휴지통에서 ${TRASH_DAYS}일간 복원할 수 있어요)`;
+  if(past || np > 0){ if(!confirmStrong(msg)) return; } else if(!confirm(msg)) return;
+  let tid; try{ tid = await moveToTrash('meetup', mt0.title, { item: mt0 }); }catch(e){ trashFail(e); return; }
+  const saved = arrRemoveKeep(state.meetups, id);
   state.meetups = state.meetups.filter(mt => mt.id !== id);
   saveMeetups();
   logActivity('모임 삭제', mt0.title);
   closeModal();
-  showToast('모임을 삭제했어요');
   renderAll();
+  showUndoToast('모임을 삭제했어요', async () => {
+    state.meetups = arrRestore(state.meetups, saved);
+    await saveMeetups(); trashDel(tid); logActivity('모임 삭제 되돌림', mt0.title); renderAll();
+  });
 }
 function approveMeetup(id){
   const mt = state.meetups.find(m => m.id === id);
@@ -1860,16 +2002,21 @@ function approveMeetup(id){
   closeModal();
   renderAll();
 }
-function rejectMeetup(id){
+async function rejectMeetup(id){
   const mt = state.meetups.find(m => m.id === id);
   if(!mt) return;
   if(!confirm(`"${mt.title}" 모임을 반려(삭제)할까요? 작성자에게는 별도 알림이 가지 않아요.`)) return;
+  let tid; try{ tid = await moveToTrash('meetup', mt.title + ' (반려)', { item: mt }); }catch(e){ trashFail(e); return; }
+  const saved = arrRemoveKeep(state.meetups, id);
   state.meetups = state.meetups.filter(m => m.id !== id);
   saveMeetups();
   logActivity('모임 반려', mt.title);
-  showToast('모임을 반려했어요');
   closeModal();
   renderAll();
+  showUndoToast('모임을 반려했어요', async () => {
+    state.meetups = arrRestore(state.meetups, saved);
+    await saveMeetups(); trashDel(tid); logActivity('모임 반려 되돌림', mt.title); renderAll();
+  });
 }
 function openPendingMeetupsModal(){
   const pending = state.meetups.filter(mt => mt.status === 'pending');
@@ -2150,10 +2297,19 @@ function addPost(title, content){
   showToast('소식을 올렸어요');
   renderAll();
 }
-function deletePost(id){
+async function deletePost(id){
+  const saved = arrRemoveKeep(state.posts, id); if(!saved) return;
+  const t = saved.item.title || '이 소식';
+  if(!confirm(`'${t}' 글을 삭제할까요?\n(삭제해도 관리자 휴지통에서 ${TRASH_DAYS}일간 복원할 수 있어요)`)) return;
+  let tid; try{ tid = await moveToTrash('post', t, { item: saved.item }); }catch(e){ trashFail(e); return; }
   state.posts = state.posts.filter(p => p.id !== id);
   savePosts();
+  logActivity('소식 삭제', t);
   renderAll();
+  showUndoToast('글을 삭제했어요', async () => {
+    state.posts = arrRestore(state.posts, saved);
+    await savePosts(); trashDel(tid); renderAll();
+  });
 }
 function openEditPostModal(postId){
   const p = state.posts.find(x=>x.id===postId);
@@ -2445,7 +2601,12 @@ async function rejectApplication(id){
 }
 async function deleteApplication(id){
   if(!confirm('이 기록을 삭제할까요?')) return;
-  try{ await db.collection('meta').doc('applications').set({ [id]: firebase.firestore.FieldValue.delete() }, { merge: true }); }catch(e){ showToast('삭제 실패'); }
+  try{
+    const ref = db.collection('meta').doc('applications');
+    const snap = await ref.get(); const old = snap.exists ? snap.data()[id] : null;
+    await ref.set({ [id]: firebase.firestore.FieldValue.delete() }, { merge: true });
+    if(old) showUndoToast('기록을 삭제했어요', async () => { await ref.set({ [id]: old }, { merge: true }); });
+  }catch(e){ showToast('삭제 실패'); }
 }
 function isExternal(m){ return !!m && m.type === 'external'; }
 function openAuthModal(){
@@ -3065,11 +3226,19 @@ function closeDeal(id){
   if(!confirm('모집을 마감할까요?')) return;
   d.closedManually = true; saveDeals(); closeModal(); renderApp();
 }
-function deleteDeal(id){
+async function deleteDeal(id){
   const d = state.deals.find(x => x.id === id); if(!d) return;
-  if(!confirm('이 공동구매를 삭제할까요?')) return;
+  const np = (d.participants || []).length;
+  const msg = `'${d.title}' 공동구매를 삭제할까요?${np ? `\n참여자 ${np}명의 신청 정보도 함께 지워져요.` : ''}\n(삭제해도 관리자 휴지통에서 ${TRASH_DAYS}일간 복원할 수 있어요)`;
+  if(np > 0){ if(!confirmStrong(msg)) return; } else if(!confirm(msg)) return;
+  let tid; try{ tid = await moveToTrash('deal', d.title, { item: d }); }catch(e){ trashFail(e); return; }
+  const saved = arrRemoveKeep(state.deals, id);
   state.deals = state.deals.filter(x => x.id !== id);
-  saveDeals(); logActivity('공동구매 삭제', d.title); closeModal(); showToast('삭제했어요'); renderApp();
+  saveDeals(); logActivity('공동구매 삭제', d.title); closeModal(); renderApp();
+  showUndoToast('삭제했어요', async () => {
+    state.deals = arrRestore(state.deals, saved);
+    await saveDeals(); trashDel(tid); logActivity('공동구매 삭제 되돌림', d.title); renderApp();
+  });
 }
 function exportDealParticipants(id){
   const d = state.deals.find(x => x.id === id); const me = currentMember();
@@ -4242,13 +4411,22 @@ function openEntryActions(id, nid){
     <button class="btn btn-ghost btn-block" style="color:#B42318;" onclick="closeModal(); deleteEntry('${id}','${nid}')">🗑 삭제</button>
   </div>`, true);
 }
-function deleteEntry(id, nid){
+async function deleteEntry(id, nid){
   const e0 = (entryStore[nid] || []).find(x => x.id === id);
   if(!entryCanEdit(e0)) return;
-  if(!confirm('이 등록 건을 삭제할까요?')) return;
-  db.collection('entryCards').doc(id).delete().catch(()=>{});
-  db.collection('noticeEntries').doc(id).delete().then(() => showToast('삭제했어요')).catch(()=>showToast('삭제 실패'));
-  logActivity('등록 명단 삭제', id);
+  if(!confirm(`'${(e0 && e0.company) || '이 등록 건'}'을(를) 삭제할까요?\n(삭제해도 관리자 휴지통에서 ${TRASH_DAYS}일간 복원할 수 있어요)`)) return;
+  const r1 = db.collection('noticeEntries').doc(id), r2 = db.collection('entryCards').doc(id);
+  let tid, d1, d2;
+  try{
+    d1 = await r1.get(); d2 = await r2.get();
+    if(!d1.exists){ showToast('이미 삭제된 항목이에요'); return; }
+    tid = await moveToTrash('entry', (e0 && e0.company) || id, { item: d1.data(), card: d2.exists ? d2.data() : null });
+  }catch(e){ trashFail(e); return; }
+  try{ await r1.delete(); if(d2.exists) await r2.delete(); }catch(e){ console.error(e); showToast('삭제 실패'); trashDel(tid); return; }
+  logActivity('등록 명단 삭제', (e0 && e0.company) || id);
+  showUndoToast('삭제했어요', async () => {
+    await r1.set(d1.data()); if(d2.exists) await r2.set(d2.data()); trashDel(tid);
+  });
 }
 function exportEntries(nid){
   if(!isAdmin()) return;
@@ -4501,7 +4679,7 @@ function noticeCardFull(n, inList, idx){
       ${richView(n)}
       ${entriesBoxHtml(n)}
       ${inList ? `<button class="btn btn-ghost btn-block" style="margin-top:12px;" onclick="openNoticeDetailModal('${n.id}')">💬 댓글 보기 · 쓰기</button>` : ''}
-      ${(admin || hasPerm('notice')) ? `<div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;"><button class="btn btn-ghost btn-sm" onclick="togglePinNotice('${n.id}')">${n.pinned ? '📌 고정 해제' : '📌 상단 고정'}</button>${admin ? `<button class="btn btn-ghost btn-sm" onclick="toggleEntries('${n.id}')">${n.entriesEnabled ? '📝 회원등록 끄기' : '📝 회원등록 켜기'}</button><button class="btn btn-ghost btn-sm" onclick="openEditNoticeModal('${n.id}')">수정</button><button class="btn btn-coral btn-sm" onclick="deleteNotice('${n.id}')">삭제</button>` : ''}</div>` : ''}
+      ${(admin || hasPerm('notice')) ? `<div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;"><button class="btn btn-ghost btn-sm" onclick="togglePinNotice('${n.id}')">${n.pinned ? '📌 고정 해제' : '📌 상단 고정'}</button>${admin ? `<button class="btn btn-ghost btn-sm" onclick="toggleEntries('${n.id}')">${n.entriesEnabled ? '📝 회원등록 끄기' : '📝 회원등록 켜기'}</button><button class="btn btn-ghost btn-sm" onclick="openEditNoticeModal('${n.id}')">수정</button>` : ''}</div>` : ''}
     </div>
   `;
 }
@@ -5089,7 +5267,7 @@ function sendMsg(otherId){
 }
 function deleteMsg(id){
   if(!confirm('이 쪽지를 삭제할까요? (상대 화면에서도 사라져요)')) return;
-  db.collection('messages').doc(id).delete().catch(() => showToast('삭제 실패'));
+  deleteDocsUndoable([db.collection('messages').doc(id)], '쪽지를 삭제했어요').catch(() => showToast('삭제 실패'));
 }
 
 function onMemberBatch(v){
@@ -5155,6 +5333,7 @@ function renderMembersTab(){
     <button class="btn btn-ghost btn-block" onclick="toggleFeature('deals')">🛍 동문장터 ${state.features && state.features.deals ? '끄기 (현재 켜짐)' : '켜기 (현재 꺼짐)'}</button>
     <button class="btn btn-accent btn-block" onclick="openStatsModal()">📈 이용 통계 (방문·조회수·회원별)</button>
     <button class="btn btn-ghost btn-block" onclick="openActivityLogModal()">🗒 관리자 활동 로그 보기</button>
+    <button class="btn btn-accent btn-block" onclick="openTrashModal()">🗑 휴지통 · 삭제한 항목 복원 (${TRASH_DAYS}일 보관)</button>
     <button class="btn btn-ghost btn-block" onclick="openReportsModal()">🚩 신고 내역 보기${state.reports && state.reports.filter(r=>!r.resolved).length ? ` (${state.reports.filter(r=>!r.resolved).length})` : ''}</button>
     ` : ''}
     ${currentMember() ? `<button class="btn btn-accent btn-block" style="margin-top:12px;" onclick="openMsgInbox()">✉ 쪽지함${msgUnreadCount() ? ` (새 쪽지 ${msgUnreadCount()})` : ''}</button>` : ''}
@@ -5257,10 +5436,10 @@ async function openDupModal(){
       <button class="btn btn-ghost btn-sm btn-block" style="margin-top:8px;" onclick="dupMarkOk(${gi})">동명이인 확인 (목록에서 빼기)</button>
     </div>`).join('');
 }
-function dupRemove(id){
+async function dupRemove(id){
   const m = state.members.find(x => x.id === id); if(!m) return;
   if(!confirm(`${m.name}${m.batch ? ' · ' + displayBatch(m.batch) : ''} (가입 ${m.joinedAt || '-'}, ${maskPhone(m.phone)}) 계정을 제외할까요?\n이 계정의 모임 신청은 함께 삭제돼요.`)) return;
-  removeMember(id);
+  await removeMember(id, true);
   openDupModal();
 }
 function dupMarkOk(gi){
@@ -5269,12 +5448,23 @@ function dupMarkOk(gi){
   saveMembers(); showToast('동명이인으로 확인했어요');
   openDupModal(); renderAll();
 }
-function removeMember(id){
-  state.members = state.members.filter(m => m.id !== id);
-  state.meetups.forEach(mt => mt.participants = mt.participants.filter(p => p.memberId !== id));
+async function removeMember(id, skipConfirm){
+  const m = state.members.find(x => x.id === id); if(!m) return;
+  if(!skipConfirm && !confirmStrong(`${m.name}${m.batch ? ' · ' + displayBatch(m.batch) : ''} 동문을 제외할까요?\n\n· 로그인할 수 없게 되고, 모임 신청도 함께 삭제돼요.\n· 제외해도 [관리자 메뉴 → 휴지통]에서 ${TRASH_DAYS}일간 복원할 수 있어요.`, '제외')) return;
+  const partSaved = {};
+  state.meetups.forEach(mt => { const own = (mt.participants || []).filter(p => p.memberId === id); if(own.length) partSaved[mt.id] = own; });
+  let tid; try{ tid = await moveToTrash('member', `${m.name}${m.batch ? ' · ' + displayBatch(m.batch) : ''}`, { item: m, parts: partSaved }); }catch(e){ trashFail(e); return; }
+  const saved = arrRemoveKeep(state.members, id);
+  state.members = state.members.filter(x => x.id !== id);
+  state.meetups.forEach(mt => mt.participants = (mt.participants || []).filter(p => p.memberId !== id));
   saveMembers(); saveMeetups();
-  showToast('동문을 제외했어요');
+  logActivity('동문 제외', m.name);
   renderAll();
+  showUndoToast('동문을 제외했어요', async () => {
+    state.members = arrRestore(state.members, saved);
+    state.meetups.forEach(mt => { if(partSaved[mt.id]) mt.participants = (mt.participants || []).concat(partSaved[mt.id]); });
+    await saveMembers(); await saveMeetups(); trashDel(tid); logActivity('동문 제외 되돌림', m.name); renderAll();
+  });
 }
 
 function renderMyTab(){
