@@ -3938,6 +3938,20 @@ function setEntryLines(kind, n){
   const end = () => { if(!drag) return; const d = drag; drag = null; document.body.style.cursor = ''; applyRows(d.n, true); };
   document.addEventListener('pointerup', end); document.addEventListener('pointercancel', end);
 })();
+// 비어 있는 업체 박스를 관리자가 숨기고 다시 보이게 하는 기능 (업체가 1건이라도 있으면 항상 보여요)
+function boxHidden(g){ const i = ENTRY_GROUPS.indexOf(g); return i >= 0 && !!state.texts && state.texts['entHide' + i] === '1'; }
+async function setBoxHidden(i, hide){
+  if(!isAdmin()) return;
+  const name = GL(ENTRY_GROUPS[i]);
+  if(hide && !confirm(`'${name}' 박스를 숨길까요?\n등록된 업체가 없을 때만 숨겨지고, 나중에 맨 아래 '숨긴 박스'에서 다시 보이게 할 수 있어요.`)) return;
+  const v = hide ? '1' : '0';
+  try{ await db.collection('meta').doc('texts').set({ ['entHide' + i]: v }, { merge: true }); }
+  catch(e){ console.error(e); showToast('저장 실패, 다시 시도해주세요'); return; }
+  state.texts = Object.assign({}, state.texts || {}, { ['entHide' + i]: v });
+  logActivity(hide ? '업체 박스 숨김' : '업체 박스 다시 표시', name);
+  document.querySelectorAll('.entries-box[data-nid]').forEach(b => renderEntryBoxes(b.getAttribute('data-nid')));
+  showToast(hide ? '박스를 숨겼어요' : '박스를 다시 표시했어요');
+}
 function entryColsNow(){ const c = normEntryCols(state.entryCols); return c || ENTRY_COLS_DEFAULT; }
 let entryColDragging = false;
 function entryTableHtml(list, nid, g, canAct){
@@ -4006,7 +4020,10 @@ function entryBoxHtml(nid, g, items){
     <div class="card" style="margin-top:14px; border:1px solid var(--line);">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
         <h3 style="margin:0; font-size:16px;">${esc(GI(g))} ${esc(GL(g))}${ENTRY_GROUPS.includes(g) ? txPen('entName' + ENTRY_GROUPS.indexOf(g)) : ''} <span style="font-weight:600; color:var(--ink-soft); font-size:13px;">${items.length}</span></h3>
-        ${g !== '미분류' ? `<button class="btn btn-accent btn-sm" onclick="openEntryModal('${nid}','${g}')">+ 등록</button>` : ''}
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          ${(isAdmin() && !items.length && ENTRY_GROUPS.includes(g)) ? `<button class="btn btn-ghost btn-sm" onclick="setBoxHidden(${ENTRY_GROUPS.indexOf(g)}, true)">숨기기</button>` : ''}
+          ${g !== '미분류' ? `<button class="btn btn-accent btn-sm" onclick="openEntryModal('${nid}','${g}')">+ 등록</button>` : ''}
+        </div>
       </div>
       <p class="helper" style="margin:4px 0 10px;">${ENTRY_GROUPS.includes(g) ? TXH('entDesc' + ENTRY_GROUPS.indexOf(g)) + txPen('entDesc' + ENTRY_GROUPS.indexOf(g)) : info.desc}</p>
       ${items.length > 1 && catKeys.length > 1 ? `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;">${chip('전체', '', items.length)}${catKeys.map(c => chip(c, c, counts[c])).join('')}</div>` : ''}
@@ -4018,11 +4035,13 @@ function renderEntryBoxes(nid){
   const admin = isAdmin();
   const gOf = e => groupOf(e) || '미분류';
   const byG = {}; all.forEach(e => { const g = gOf(e); (byG[g] = byG[g] || []).push(e); });
-  const order = ENTRY_GROUPS.slice().sort((a,b) => (byG[b]||[]).length - (byG[a]||[]).length || ENTRY_GROUPS.indexOf(a) - ENTRY_GROUPS.indexOf(b)).concat(byG['미분류'] ? ['미분류'] : []);
+  const order = ENTRY_GROUPS.slice().sort((a,b) => (byG[b]||[]).length - (byG[a]||[]).length || ENTRY_GROUPS.indexOf(a) - ENTRY_GROUPS.indexOf(b)).concat(byG['미분류'] ? ['미분류'] : []).filter(g => !(boxHidden(g) && !(byG[g] || []).length));
+  const hiddenBoxes = ENTRY_GROUPS.filter(g => boxHidden(g) && !(byG[g] || []).length);
   const html = `
     <div class="section-title" style="margin-top:14px;">${TXH('entTitle')} (${all.length})${txPen('entTitle')}</div>
     <p class="helper" style="margin:0 0 4px;">${TXH('entHelp')}${txPen('entHelp')}</p>
     ${order.map(g => entryBoxHtml(nid, g, byG[g] || [])).join('')}
+    ${admin && hiddenBoxes.length ? `<div class="helper" style="margin-top:12px;">숨긴 박스 (관리자만 보여요): ${hiddenBoxes.map(g => `<button type="button" class="btn btn-ghost btn-sm" style="margin:2px 4px 2px 0;" onclick="setBoxHidden(${ENTRY_GROUPS.indexOf(g)}, false)">${esc(GI(g))} ${esc(GL(g))} 다시 보이기</button>`).join('')}</div>` : ''}
     ${admin ? `<button class="btn btn-ghost btn-block" style="margin-top:12px;" onclick="openEntryImportModal('${nid}')">⬆ 엑셀로 일괄 등록</button>` : ''}
     ${admin && all.length ? `<button class="btn btn-ghost btn-block" onclick="exportEntries('${nid}')">⬇ 등록 명단 엑셀</button>` : ''}
   `;
@@ -4306,7 +4325,7 @@ function openEntryEditModal(id, nid){
       </div></div>` : `<div class="card" style="background:#F7F8FA; font-size:13px;">기수·성함: <b>${e.batch ? e.batch + '회 ' : ''}${val(e.name)}</b></div>`}
     <div class="field"><label>공동대표 <span class="helper">(선택 · <b>대표자는 최대 2인까지만</b> 등록할 수 있어요)</span></label><div style="display:flex; gap:8px;"><input id="enBatch2" type="number" min="1" placeholder="기수(숫자)" style="width:90px;" value="${e.batch2 || ''}"><input id="enName2" placeholder="성함만 (직함 없이)" maxlength="20" style="flex:1;" value="${val(plainWho(e.name2))}"></div></div>
     ${entryCatFieldHtml(nid, e.category, groupOf(e))}
-    ${adm ? `<div class="field"><label>대분류 <span class="helper">(관리자 전용 — 자동 판정이 틀릴 때만 지정, 현재 자동: ${esc(groupOf(Object.assign({}, e, {group:''})) || '판정 불가')})</span></label><select id="enGroup"><option value="">(자동)</option>${ENTRY_GROUPS.map(g => `<option value="${g}" ${e.group === g ? 'selected' : ''}>${esc(GL(g))}</option>`).join('')}</select></div>` : ''}
+    ${adm ? `<div class="field"><label>대분류 <span class="helper">(관리자 전용 — 자동 판정이 틀릴 때만 지정, 현재 자동: ${esc(groupOf(Object.assign({}, e, {group:''})) || '판정 불가')})</span></label><select id="enGroup"><option value="">(자동)</option>${ENTRY_GROUPS.filter(g => !boxHidden(g) || e.group === g).map(g => `<option value="${g}" ${e.group === g ? 'selected' : ''}>${esc(GL(g))}</option>`).join('')}</select></div>` : ''}
     <div class="field"><label>상호명 *</label><input id="enCompany" maxlength="${adm ? 100 : 25}" value="${val(e.company)}"></div>
     ${(!adm && groupOf(e) === ENTRY_GROUPS[3]) ? '' : `<div class="field"><label>홈페이지·SNS 링크 <span class="helper">(선택 · 상호명을 누르면 이동해요)</span></label><input id="enHome" maxlength="300" value="${val(e.homepage)}"></div>`}
     <div class="field"><label>주요서비스 <span class="helper">(${adm ? '' : '50자 이내'})</span></label><input id="enService" maxlength="${adm ? 200 : 50}" value="${val(e.service)}"></div>
@@ -4357,7 +4376,7 @@ function openEntryMoveModal(id, nid){
   window._mv = { id, nid };
   openModal('다른 탭으로 옮기기', `
     <div class="card" style="background:#F7F8FA; font-size:13px;"><b>${esc(e.company)}</b><br>주요서비스: ${esc(e.service || '(없음)')}<br>지금 위치: ${esc(g ? GL(g) : '미분류')} › ${esc((e.category || '').trim() || '미분류')}${guess ? `<br><span style="color:var(--accent-dark,#B7791F);">주요서비스로 보면 <b>${esc(GL(guess))}</b> 분야로 보여요</span>` : ''}</div>
-    <div class="field"><label>옮길 분야(탭)</label><select id="mvGroup" onchange="entryMoveGroupChange(this.value)">${ENTRY_GROUPS.map(x => `<option value="${x}" ${x === (guess || g) ? 'selected' : ''}>${esc(GL(x))}</option>`).join('')}</select></div>
+    <div class="field"><label>옮길 분야(탭)</label><select id="mvGroup" onchange="entryMoveGroupChange(this.value)">${ENTRY_GROUPS.filter(x => !boxHidden(x) || x === (guess || g)).map(x => `<option value="${x}" ${x === (guess || g) ? 'selected' : ''}>${esc(GL(x))}</option>`).join('')}</select></div>
     <div class="field"><label>업종</label><select id="mvCat">${entryMoveCatOptions(nid, guess || g || ENTRY_GROUPS[0], (guess && guess !== g) ? '' : (e.category || '').trim())}</select></div>
     ${canMsg ? `<div class="field"><label>등록자(${esc(owner.name)})에게 보낼 쪽지</label><textarea id="mvMsg" rows="4" maxlength="500">${esc('[' + e.company + '] 등록 건이 주요서비스와 일치하는 탭으로 이동되었습니다.\n(이동 위치: ○○)')}</textarea><label style="display:flex; gap:6px; align-items:center; margin-top:6px; font-size:13px;"><input type="checkbox" id="mvSend" checked style="width:auto;"> 쪽지 보내기</label></div>` : `<p class="helper">${owner ? '내가 등록한 글이라 쪽지는 보내지 않아요.' : '등록자가 가입 회원으로 확인되지 않아 쪽지는 보내지 않아요.'}</p>`}
     <button class="btn btn-accent btn-block" onclick="saveEntryMove()">옮기기</button>`);
