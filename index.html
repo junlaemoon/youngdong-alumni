@@ -1001,11 +1001,14 @@ function doLogin(phone, pin){
     if(ap){ alert('외부 가입 신청이 아직 승인 대기 중이에요.\n\n운영진이 소개자 확인 후 승인하면 같은 번호·PIN으로 로그인할 수 있어요. (보통 1~3일)'); return; }
     authFailed(); showToast('휴대폰 번호 또는 PIN이 일치하지 않아요'); return;
   }
+  if(m.suspended && m.role !== 'admin'){ alert(`이용이 일시 정지된 계정이에요.${m.suspendReason ? '\n사유: ' + m.suspendReason : ''}\n\n운영진에게 문의해주세요.`); return; }
+  if(extExpired(m) && m.role !== 'admin'){ alert('외부 회원 이용 기간(1년)이 끝났어요.\n\n소개해주신 동문을 통해 운영진에게 재승인을 요청해주세요.'); return; }
   authOk();
   state.session = { memberId: m.id };
   saveSession();
   closeModal();
   showToast(`${m.name}님, 반가워요!`);
+  notifyReferralChecks();
   checkMyPromotions();
   renderAll();
 }
@@ -1785,6 +1788,7 @@ function reportPost(postId){
   state.reports.push(report);
   db.collection('reports').doc(report.id).set(report).catch(()=>{});
   showToast('신고가 접수됐어요, 감사합니다');
+  if(p.authorId) checkAutoSuspend(p.authorId);
 }
 function resolveReport(reportId){
   const r = state.reports.find(x => x.id === reportId);
@@ -2220,6 +2224,7 @@ function requestContact(targetId){
   if(!requireLogin()) return;
   const me = currentMember();
   if(me.id === targetId) return;
+  if(isExternal(me)){ showToast('외부 회원은 연락처를 요청할 수 없어요. 쪽지를 이용해주세요'); return; }
   const exists = state.requests.find(r => r.fromId === me.id && r.toId === targetId && r.status !== 'declined');
   if(exists){ showToast('이미 요청을 보냈어요'); return; }
   state.requests.push({ id: uid(), fromId: me.id, toId: targetId, status: 'pending', createdAt: Date.now() });
@@ -2239,6 +2244,7 @@ function contactStateWith(otherId){
   const me = currentMember();
   if(!me) return { state:'none' };
   if(me.role === 'admin') return { state:'accepted' }; // 플랫폼관리자는 옴니 모드: 항상 연락처 공개
+  if(isExternal(me)) return { state:'blocked' }; // 외부 회원: 연락처는 열람·요청 불가, 쪽지로만 연락
   const mine = state.requests.find(r => r.fromId === me.id && r.toId === otherId && r.status !== 'declined');
   const theirs = state.requests.find(r => r.fromId === otherId && r.toId === me.id && r.status !== 'declined');
   const accepted = (mine && mine.status === 'accepted') || (theirs && theirs.status === 'accepted');
@@ -2483,11 +2489,22 @@ function externalFormHtml(){
       <div class="field"><label>소개 동문 휴대폰 뒤 4자리</label><input id="exRefPhone" inputmode="numeric" maxlength="4" placeholder="1234" oninput="this.value=this.value.replace(/[^0-9]/g,'')"></div>
     </div>
     <div class="field"><label>이 앱을 어떻게 알게 되셨나요? <span class="helper">(선택)</span></label><input id="exHow" maxlength="60" placeholder="예: 소개 동문이 단톡방 링크를 보내줌"></div>
-    <p class="section-title" style="margin:14px 0 6px;">⚠ 이용 전 꼭 확인해주세요</p>
+    <p class="section-title" style="margin:14px 0 6px;">⚠ 폐쇄 커뮤니티 이용 안내</p>
+    <div class="card" style="background:#F3F6FB; border-color:#D5DEEE; margin-bottom:8px;">
+      <p class="helper" style="margin:0; line-height:1.75;">이 앱은 <b>영동고 동문 중심의 폐쇄 커뮤니티</b>예요.<br>
+      · 승인 후 <b>${EXT_PROBATION_DAYS}일간</b>은 일정·공지·소식 중심으로 이용하고, 동문 명단·업체 명단은 이후에 열려요.<br>
+      · 외부 회원은 <b>쪽지로만</b> 연락할 수 있고(하루 ${EXT_MSG_DAILY}건), 동문 연락처는 볼 수 없어요.<br>
+      · 업체·장터·모임·소식 <b>등록은 할 수 없어요</b> (영업·홍보 방지).<br>
+      · 소개해주신 동문에게 <b>앱으로 확인 요청</b>이 가며, 소개 동문은 1인당 최대 ${EXT_REF_LIMIT}명까지 소개할 수 있어요.<br>
+      · 이용 기간은 승인 후 <b>1년</b>이고, 이후 소개 동문을 통해 재승인을 받아야 해요.<br>
+      · 신고가 쌓이거나 규정을 어기면 <b>이용이 정지</b>되고 소개 동문께도 알려질 수 있어요.</p>
+    </div>
     <div class="card" style="margin-bottom:8px;">
-      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5; margin-bottom:8px;"><input type="checkbox" id="exAgree1" style="width:auto; margin-top:3px;"> 동문의 연락처 등 개인정보를 <b>무단으로 수집·저장·외부에 공유하지 않겠습니다.</b></label>
-      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5; margin-bottom:8px;"><input type="checkbox" id="exAgree2" style="width:auto; margin-top:3px;"> 허락 없는 <b>광고·영업·권유, 정치·종교 활동을 하지 않겠습니다.</b> (사업 안내는 운영진이 허용한 곳에서만 합니다)</label>
-      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5;"><input type="checkbox" id="exAgree3" style="width:auto; margin-top:3px;"> 적은 내용이 사실이며, 운영진이 <b>소개 동문께 확인</b>하는 데 동의합니다. 허위이거나 위 약속을 어기면 <b>승인 취소·탈퇴</b>될 수 있음을 확인했어요.</label>
+      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5; margin-bottom:8px;"><input type="checkbox" id="exAgree1" style="width:auto; margin-top:3px;"><span>동문의 연락처 등 개인정보를 <b>무단으로 수집·저장·외부에 공유하지 않겠습니다.</b></span></label>
+      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5; margin-bottom:8px;"><input type="checkbox" id="exAgree2" style="width:auto; margin-top:3px;"><span>허락 없는 <b>광고·영업·권유, 정치·종교 활동을 하지 않겠습니다.</b> (사업 안내는 운영진이 허용한 곳에서만 합니다)</span></label>
+      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5; margin-bottom:8px;"><input type="checkbox" id="exAgree4" style="width:auto; margin-top:3px;"><span>이 앱의 게시물·명단·사진·대화 내용을 <b>캡처하거나 외부(SNS·단체방·언론 등)에 옮기지 않겠습니다.</b> 지나친 <b>쪽지 발송·영업 목적의 활용</b>도 하지 않겠습니다.</span></label>
+      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5; margin-bottom:8px;"><input type="checkbox" id="exAgree5" style="width:auto; margin-top:3px;"><span>가입 신청서의 개인정보(이름·연락처·소속 등) 수집·이용(<b>동문 확인·운영 목적</b>)에 동의합니다.</span></label>
+      <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px; line-height:1.5;"><input type="checkbox" id="exAgree3" style="width:auto; margin-top:3px;"><span>적은 내용이 사실이며, 운영진이 <b>소개 동문께 확인</b>하는 데 동의합니다. 허위이거나 위 약속을 어기면 <b>승인 취소·탈퇴</b>될 수 있음을 확인했어요.</span></label>
     </div>
     <p class="helper">외부 회원은 가입 후에도 '외부 회원'으로 표시되고, 다른 동문의 연락처는 상대방이 수락해야만 볼 수 있어요.</p>
     <button class="btn btn-accent btn-block" onclick="submitExternalApplication()">가입 신청하기</button>
@@ -2506,11 +2523,15 @@ async function submitExternalApplication(){
   if(detail.length < 20) miss.push('활동 계획(20자 이상)');
   if(!refName) miss.push('소개 동문 이름'); if(!refBatch) miss.push('소개 동문 기수'); if(!/^\d{4}$/.test(refPhone4)) miss.push('소개 동문 휴대폰 뒤 4자리');
   if(miss.length){ showToast('확인해주세요: ' + miss.join(', ')); return; }
-  if(!['exAgree1','exAgree2','exAgree3'].every(id => document.getElementById(id).checked)){ showToast('주의사항 3가지에 모두 동의해주세요'); return; }
+  if(!['exAgree1','exAgree2','exAgree3','exAgree4','exAgree5'].every(id => document.getElementById(id).checked)){ showToast('주의사항 5가지에 모두 동의해주세요'); return; }
   if(state.members.some(m => m.phone === phone)){ showToast('이미 가입된 번호예요. 로그인을 이용해주세요'); return; }
   const old = (state.applications || []).find(a => a.phone === phone);
   if(old && old.status !== 'rejected'){ showToast('이미 신청하셨어요. 승인을 기다려주세요'); return; }
   const ref = state.members.find(m => normName(m.name) === normName(refName) && String(batchNumber(m.batch)) === String(Number(refBatch)));
+  if(ref){
+    const used = state.members.filter(m => isExternal(m) && m.refMemberId === ref.id).length + (state.applications || []).filter(a => a.status === 'pending' && a.refMemberId === ref.id).length;
+    if(used >= EXT_REF_LIMIT){ showToast(`소개 동문은 최대 ${EXT_REF_LIMIT}명까지 소개할 수 있어요. 다른 동문의 소개를 받아주세요`); return; }
+  }
   const app = {
     id: uid(), status: 'pending', createdAt: Date.now(), joinedAt: ymd(new Date()),
     name, intro: intro.slice(0,60), home: v('exHome').slice(0,30), work: v('exWork').slice(0,30),
@@ -2519,6 +2540,7 @@ async function submitExternalApplication(){
     refMemberId: ref ? ref.id : '',
     refPhoneOk: !!(ref && String(ref.phone || '').slice(-4) === refPhone4),
     how: how.slice(0,60), agreed: true,
+    pledge: { ver: PLEDGE_VER, at: Date.now(), items: 5 }, refConfirm: '',
   };
   try{
     const upd = { [app.id]: app };
@@ -2530,7 +2552,7 @@ async function submitExternalApplication(){
     <div style="text-align:center; padding:6px 0 4px;">
       <div style="font-size:40px;">📨</div>
       <p style="font-weight:800; font-size:16px; margin:8px 0;">${esc(name)}님, 가입 신청 완료!</p>
-      <p class="helper" style="line-height:1.7;">운영진이 소개해주신 <b>${esc(refName)}</b> 동문께 확인한 뒤 승인해요.<br>승인되면 방금 입력한 <b>휴대폰 번호와 PIN</b>으로 로그인할 수 있어요. (보통 1~3일)</p>
+      <p class="helper" style="line-height:1.7;">운영진이 소개해주신 <b>${esc(refName)}</b> 동문께 확인한 뒤 승인해요.<br>소개 동문이 앱에서 확인하고, 운영진 2인이 승인하면 방금 입력한 <b>휴대폰 번호와 PIN</b>으로 로그인할 수 있어요. (보통 1~3일)</p>
     </div>
     <button class="btn btn-accent btn-block" onclick="closeModal()">확인</button>
   `, true);
@@ -2555,10 +2577,13 @@ function openApplicationsModal(){
       <div class="req-row"><span class="req-sub">활동 계획</span><span class="req-name" style="white-space:pre-wrap;">${esc(a.detail)}</span></div>
       <div class="req-row"><span class="req-sub">소개 동문</span><span class="req-name">${esc(a.refName)} · ${esc(a.refBatch)}회 (뒤 ${esc(a.refPhone4)})</span></div>
       <div class="req-row"><span class="req-sub">소개자 확인</span><span class="req-name">${refLine}</span></div>
+      <div class="req-row"><span class="req-sub">소개 동문 앱 확인</span><span class="req-name">${a.refConfirm === 'yes' ? '<span style="color:#15803D; font-weight:700;">✅ 소개했다고 답함</span>' : a.refConfirm === 'no' ? '<span style="color:#B91C1C; font-weight:700;">❌ 모르는 분이라고 답함</span>' : '<span style="color:#B45309; font-weight:700;">⏳ 아직 답이 없어요</span>'}</span></div>
+      <div class="req-row"><span class="req-sub">서약</span><span class="req-name">${a.pledge ? `${new Date(a.pledge.at).toLocaleString('ko-KR')} · ${a.pledge.items}개 항목 동의` : '(예전 신청서 · 3개 항목)'}</span></div>
+      ${(a.approvals || []).length ? `<div class="req-row"><span class="req-sub">승인 단계</span><span class="req-name">${(a.approvals || []).map(x => '1차 ' + esc(x.name)).join(', ')}</span></div>` : ''}
       ${a.how ? `<div class="req-row"><span class="req-sub">알게 된 경로</span><span class="req-name">${esc(a.how)}</span></div>` : ''}
       ${a.status === 'rejected' ? `<p class="helper">반려 사유: ${esc(a.rejectReason || '-')}</p>` : ''}
       <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
-        ${a.status === 'pending' ? `<button class="btn btn-accent btn-sm" onclick="approveApplication('${a.id}')">승인</button><button class="btn btn-coral btn-sm" onclick="rejectApplication('${a.id}')">반려</button>` : ''}
+        ${a.status === 'pending' ? `<button class="btn btn-accent btn-sm" onclick="approveApplication('${a.id}')">${approverList().length >= 2 ? ((a.approvals || []).length ? '최종 승인' : '1차 승인') : '승인'}</button><button class="btn btn-coral btn-sm" onclick="rejectApplication('${a.id}')">반려</button>` : ''}
         ${refM ? `<button class="btn btn-ghost btn-sm" onclick="closeModal(); openMsgThread('${refM.id}')">✉ 소개 동문께 쪽지</button>` : ''}
         ${a.status === 'rejected' ? `<button class="btn btn-ghost btn-sm" onclick="deleteApplication('${a.id}')">기록 삭제</button>` : ''}
       </div>
@@ -2570,22 +2595,37 @@ function openApplicationsModal(){
 }
 async function approveApplication(id){
   const a = (state.applications || []).find(x => x.id === id); if(!a) return;
+  const me = currentMember(); if(!me) return;
   if(state.members.some(m => m.phone === a.phone)){ showToast('이미 가입된 번호예요. 신청을 반려해주세요'); return; }
-  if(!confirm(`${a.name}님을 외부 회원으로 승인할까요?\n\n소개 동문(${a.refName} ${a.refBatch}회)께 확인하셨나요?`)) return;
-  const me = currentMember();
+  if(a.refConfirm === 'no'){ showToast('소개 동문이 "모르는 분"이라고 답한 신청이에요. 반려해주세요'); return; }
+  const approvals = a.approvals || [];
+  if(approvals.some(x => x.id === me.id)){ showToast('이미 1차 승인하셨어요. 다른 운영진이 최종 승인해야 해요'); return; }
+  const twoStep = approverList().length >= 2;
+  const refLine = a.refConfirm === 'yes' ? '✅ 소개 동문이 앱에서 소개했다고 확인했어요.' : '⚠ 소개 동문의 앱 확인이 아직 없어요. 쪽지·전화로 직접 확인하셨나요?';
+  const stage = twoStep ? (approvals.length ? '최종 승인' : '1차 승인') : '승인';
+  if(!confirm(`${a.name}님을 외부 회원으로 ${stage}할까요?\n\n${refLine}${twoStep && !approvals.length ? '\n\n(외부 회원은 운영진 2인이 확인해야 가입돼요. 1차 승인 후 다른 운영진이 최종 승인합니다)' : ''}`)) return;
+  if(twoStep && !approvals.length){
+    try{ await db.collection('meta').doc('applications').set({ [id]: { approvals: [{ id: me.id, name: me.name, at: Date.now() }] } }, { merge: true }); }
+    catch(e){ console.error(e); showToast('처리 중 오류가 발생했어요'); return; }
+    logActivity('외부 가입 1차 승인', a.name);
+    showToast('1차 승인했어요. 다른 운영진의 최종 승인이 필요해요');
+    return;
+  }
+  const names = approvals.map(x => x.name).concat(me.name);
   const member = {
     id: uid(), name: a.name, intro: a.intro, home: a.home || '', work: a.work || '', batch: '',
     phone: a.phone, pin: a.pin, hint: a.hint, role: 'member', joinedAt: ymd(new Date()),
     type: 'external', extRelation: a.relation, extPurpose: a.purpose, extDetail: a.detail,
     refName: a.refName, refBatch: a.refBatch, refMemberId: a.refMemberId || '',
-    approvedAt: ymd(new Date()), approvedBy: me ? me.name : '',
+    approvedAt: ymd(new Date()), approvedBy: names.join(', '),
+    pledgeAt: (a.pledge && a.pledge.at) || 0, pledgeVer: (a.pledge && a.pledge.ver) || 'legacy', refConfirm: a.refConfirm || '',
   };
   state.members.push(member);
   try{
     await saveMembers();
     await db.collection('meta').doc('applications').set({ [id]: firebase.firestore.FieldValue.delete() }, { merge: true });
   }catch(e){ console.error(e); showToast('승인 처리 중 오류가 발생했어요'); return; }
-  logActivity('외부 회원 승인', `${a.name} (소개: ${a.refName} ${a.refBatch}회)`);
+  logActivity('외부 회원 승인', `${a.name} (소개: ${a.refName} ${a.refBatch}회 · 승인: ${names.join(', ')})`);
   showToast(`${a.name}님을 승인했어요`);
   renderAll();
 }
@@ -2609,6 +2649,142 @@ async function deleteApplication(id){
   }catch(e){ showToast('삭제 실패'); }
 }
 function isExternal(m){ return !!m && m.type === 'external'; }
+
+/* ---------------------------------------------------------
+   외부 회원 보안 장치
+   · 승인 후 30일은 '수습' (일정·공지만) · 영업/홍보성 기능은 외부 회원 항상 제한
+   · 소개 동문 앱 확인 · 소개 인원 3명 제한 · 1년 만료/재승인 · 신고 3명 누적 자동 정지 · 승인 2인 확인
+--------------------------------------------------------- */
+const EXT_PROBATION_DAYS = 30;
+const EXT_VALID_DAYS = 365;
+const EXT_REF_LIMIT = 3;
+const EXT_MSG_DAILY = 10;
+const REPORT_AUTO_N = 3;
+const PLEDGE_VER = '2026-12';
+function daysSince(ymdStr){ if(!ymdStr) return 9999; const d = new Date(ymdStr + 'T00:00:00'); return Math.floor((Date.now() - d.getTime()) / 86400000); }
+function extProbation(m){ return isExternal(m) && !m.extFull && !!m.approvedAt && daysSince(m.approvedAt) < EXT_PROBATION_DAYS; }
+function extExpired(m){ return isExternal(m) && !!(m.renewedAt || m.approvedAt) && daysSince(m.renewedAt || m.approvedAt) >= EXT_VALID_DAYS; }
+function extExpiryDate(m){ const d = new Date((m.renewedAt || m.approvedAt || ymd(new Date())) + 'T00:00:00'); d.setDate(d.getDate() + EXT_VALID_DAYS); return ymd(d); }
+function extDaysLeft(m){ return (m.renewedAt || m.approvedAt) ? EXT_VALID_DAYS - daysSince(m.renewedAt || m.approvedAt) : EXT_VALID_DAYS; }
+// 외부 회원은 영업·홍보로 이어질 수 있는 기능(업체·장터·모임·소식 등록)을 쓸 수 없어요
+function extNoSales(label){
+  const me = currentMember();
+  if(isExternal(me)){ showToast(`외부 회원은 ${label}을(를) 할 수 없어요 (영업·홍보 방지)`); return true; }
+  return false;
+}
+function approverList(){ return state.members.filter(m => m.role === 'admin' || m[PERM_FIELD.members]); }
+// 정지·만료된 계정은 즉시 로그아웃
+let _enfBusy = false;
+function enforceMemberStatus(){
+  const me = currentMember(); if(!me || _enfBusy || me.role === 'admin') return;
+  let msg = '';
+  if(me.suspended) msg = `이용이 일시 정지됐어요.${me.suspendReason ? '\n사유: ' + me.suspendReason : ''}\n\n운영진에게 문의해주세요.`;
+  else if(extExpired(me)) msg = '외부 회원 이용 기간(1년)이 끝났어요.\n소개해주신 동문을 통해 운영진에게 재승인을 요청해주세요.';
+  if(!msg) return;
+  _enfBusy = true; state.session = null; saveSession();
+  setTimeout(() => { alert(msg); _enfBusy = false; renderAll(); }, 50);
+}
+// 소개 동문 본인 확인 (앱 안에서)
+function referralChecksFor(me){ return me ? (state.applications || []).filter(a => a.status === 'pending' && a.refMemberId === me.id && !a.refConfirm) : []; }
+async function confirmReferral(id, yes){
+  const me = currentMember(); const a = (state.applications || []).find(x => x.id === id);
+  if(!me || !a || a.refMemberId !== me.id) return;
+  const q = yes
+    ? `${a.name}님을 직접 소개하신 게 맞나요?\n\n· 소개하신 분이 규정을 어기면 소개자인 회원님께도 알림이 갈 수 있어요.\n· 소개 인원은 1인당 최대 ${EXT_REF_LIMIT}명이에요.`
+    : `${a.name}님은 모르는 분(소개한 적 없음)으로 운영진에게 알릴까요?`;
+  if(!confirm(q)) return;
+  try{ await db.collection('meta').doc('applications').set({ [id]: { refConfirm: yes ? 'yes' : 'no', refConfirmAt: Date.now() } }, { merge: true }); }
+  catch(e){ console.error(e); showToast('처리 중 오류가 발생했어요. 다시 시도해주세요'); return; }
+  logActivity(yes ? '소개 확인(예)' : '소개 확인(아니오)', `${a.name} ← ${me.name}`);
+  showToast(yes ? '소개 확인을 보냈어요. 감사합니다' : '모르는 분으로 알렸어요');
+  renderApp();
+}
+function notifyReferralChecks(){
+  const n = referralChecksFor(currentMember()).length;
+  if(n) setTimeout(() => showToast(`나를 소개자로 적은 가입 신청 ${n}건이 있어요 (마이페이지에서 확인)`), 1500);
+}
+function extStatusCardHtml(me){
+  const refs = referralChecksFor(me);
+  let h = '';
+  if(refs.length){
+    h += `<div class="section-title">소개 확인 요청 (${refs.length})</div>` + refs.map(a => `
+      <div class="card" style="border-color:#F0DCA8; background:#FFF7E8;">
+        <p style="margin:0 0 4px; font-weight:800;">${esc(a.name)}님이 회원님을 소개자로 적었어요</p>
+        <p class="helper" style="margin:0 0 8px; line-height:1.6;">관계: ${esc(a.relation)} · 목적: ${esc(a.purpose)}<br>직접 소개하신 분이 맞는지 확인해주세요. 모르는 분이면 '모르는 분이에요'를 눌러주세요.</p>
+        <div style="display:flex; gap:8px;"><button class="btn btn-accent btn-sm" onclick="confirmReferral('${a.id}', true)">맞아요, 소개했어요</button><button class="btn btn-ghost btn-sm" onclick="confirmReferral('${a.id}', false)">모르는 분이에요</button></div>
+      </div>`).join('');
+  }
+  if(isExternal(me)){
+    const left = extDaysLeft(me);
+    h += `<div class="card" style="margin-top:12px;"><p style="margin:0 0 4px; font-weight:800;">외부 회원 이용 안내</p><p class="helper" style="margin:0; line-height:1.7;">
+      ${extProbation(me) ? `· 승인 후 ${EXT_PROBATION_DAYS}일간(${EXT_PROBATION_DAYS - daysSince(me.approvedAt)}일 남음)은 <b>일정·공지·소식 열람</b> 위주로 이용할 수 있어요. 동문 명단·업체 명단은 이후에 열려요.<br>` : ''}
+      · 연락은 <b>쪽지</b>로만 가능해요 (하루 ${EXT_MSG_DAILY}건까지).<br>
+      · 업체·장터·모임·소식 등록은 할 수 없어요.<br>
+      · 이용 기간은 <b>${extExpiryDate(me)}</b>까지예요${left <= 30 ? ` <b style="color:#B45309;">(${Math.max(left, 0)}일 남음 — 소개 동문을 통해 재승인을 요청해주세요)</b>` : ''}.</p></div>`;
+  }
+  return h;
+}
+function notifyReferrer(m, what){
+  const me = currentMember(); if(!me || !m || !m.refMemberId || m.refMemberId === me.id) return;
+  const ref = state.members.find(x => x.id === m.refMemberId); if(!ref) return;
+  if(!confirm(`소개해주신 동문(${ref.name})께 알림 쪽지를 보낼까요?`)) return;
+  const id = uid();
+  db.collection('messages').doc(id).set({ id, fromId: me.id, toId: ref.id, text: `[운영진 알림] 회원님이 소개하신 ${m.name}님의 계정이 ${what}되었어요. 자세한 내용은 운영진에게 문의해주세요.`, createdAt: Date.now(), readAt: null }).then(() => showToast('소개 동문께 알림을 보냈어요')).catch(() => showToast('알림 쪽지 전송은 실패했어요'));
+}
+async function toggleSuspend(id){
+  if(!canManageMembers()) return;
+  const m = state.members.find(x => x.id === id); if(!m || m.role === 'admin') return;
+  if(m.suspended){
+    if(!confirm(`${m.name}님의 이용 정지를 해제할까요?`)) return;
+    m.suspended = false; m.suspendReason = ''; m.suspendedAt = 0; m.suspendAuto = false;
+    await saveMembers(); logActivity('이용 정지 해제', m.name); showToast('정지를 해제했어요');
+  }else{
+    const reason = prompt(`${m.name}님을 일시 정지할까요?\n정지되면 로그인할 수 없어요. 사유를 적어주세요 (선택)`, '');
+    if(reason === null) return;
+    m.suspended = true; m.suspendReason = reason.trim().slice(0, 100); m.suspendedAt = Date.now(); m.suspendAuto = false;
+    await saveMembers(); logActivity('이용 정지', `${m.name}${m.suspendReason ? ' · ' + m.suspendReason : ''}`); showToast('일시 정지했어요');
+    if(isExternal(m)) notifyReferrer(m, '이용 정지');
+  }
+  closeModal(); renderAll();
+}
+async function renewExternal(id){
+  if(!canManageMembers()) return;
+  const m = state.members.find(x => x.id === id); if(!m || !isExternal(m)) return;
+  if(!confirm(`${m.name}님의 이용 기간을 1년 연장(재승인)할까요?\n\n소개 동문께 계속 활동해도 되는지 확인하셨나요?`)) return;
+  m.renewedAt = ymd(new Date());
+  await saveMembers(); logActivity('외부 회원 재승인', m.name); showToast('1년 연장했어요');
+  closeModal(); renderAll();
+}
+async function toggleExtFull(id){
+  if(!canManageMembers()) return;
+  const m = state.members.find(x => x.id === id); if(!m || !isExternal(m)) return;
+  const to = !m.extFull;
+  if(!confirm(to ? `${m.name}님의 수습 제한(${EXT_PROBATION_DAYS}일)을 풀고 동문 명단·업체 명단 열람을 허용할까요?` : `${m.name}님을 다시 수습 제한 상태로 돌릴까요?`)) return;
+  m.extFull = to; await saveMembers(); logActivity(to ? '외부 회원 열람 확대' : '외부 회원 열람 제한', m.name);
+  showToast(to ? '열람을 허용했어요' : '열람을 제한했어요'); closeModal(); renderAll();
+}
+function openStatusModal(){
+  if(!canManageMembers()) return;
+  const sus = state.members.filter(m => m.suspended);
+  const exp = state.members.filter(m => isExternal(m) && !m.suspended && extDaysLeft(m) <= 30).sort((a, b) => extDaysLeft(a) - extDaysLeft(b));
+  openModal('⏸ 정지·만료 관리', `
+    <div class="section-title" style="margin-top:0;">이용 정지 (${sus.length})</div>
+    ${sus.length ? sus.map(m => `<div class="card"><p style="margin:0 0 2px; font-weight:800;">${esc(m.name)} ${m.batch ? '· ' + esc(displayBatch(m.batch)) : '<span class="pill">외부</span>'}</p><p class="req-sub" style="margin:0 0 8px;">${esc(m.suspendReason || '-')} · ${m.suspendedAt ? new Date(m.suspendedAt).toLocaleDateString('ko-KR') : ''}${m.suspendAuto ? ' · 자동 정지' : ''}</p><button class="btn btn-accent btn-sm" onclick="toggleSuspend('${m.id}')">정지 해제</button></div>`).join('') : '<div class="empty">정지된 회원이 없어요</div>'}
+    <div class="section-title">외부 회원 만료 예정·만료 (30일 이내)</div>
+    ${exp.length ? exp.map(m => `<div class="card"><p style="margin:0 0 2px; font-weight:800;">${esc(m.name)} <span class="pill">외부</span></p><p class="req-sub" style="margin:0 0 8px;">만료일 ${extExpiryDate(m)} · ${extDaysLeft(m) <= 0 ? '<b style="color:#B91C1C;">만료됨</b>' : extDaysLeft(m) + '일 남음'} · 소개 ${esc(m.refName || '-')}</p><button class="btn btn-accent btn-sm" onclick="renewExternal('${m.id}')">1년 연장(재승인)</button></div>`).join('') : '<div class="empty">해당하는 외부 회원이 없어요</div>'}
+  `, true);
+}
+// 신고가 서로 다른 회원 3명 이상 쌓이면 자동 정지(운영진이 확인 후 해제)
+function checkAutoSuspend(authorId){
+  const t = state.members.find(m => m.id === authorId); if(!t || t.role === 'admin' || t.suspended) return;
+  const ids = new Set(state.posts.filter(p => p.authorId === authorId).map(p => p.id));
+  const reps = (state.reports || []).filter(r => r.targetType === 'post' && ids.has(r.targetId) && !r.resolved);
+  const who = new Set(reps.map(r => r.reporterId));
+  if(who.size >= REPORT_AUTO_N){
+    t.suspended = true; t.suspendedAt = Date.now(); t.suspendAuto = true; t.suspendReason = `신고 ${who.size}명 누적 (자동 정지)`;
+    saveMembers(); logActivity('자동 이용 정지', `${t.name} · 신고 ${who.size}명`);
+  }
+}
 function openAuthModal(){
   openModal('로그인 / 가입', `
     <div class="auth-toggle">
@@ -2671,6 +2847,7 @@ function openNoticeModal(){
 }
 function openMeetupModal(){
   if(!requireWritePermission('meetup')) return;
+  if(extNoSales('모임 등록')) return;
   const d = state.selectedDate || ymd(new Date());
   pendingPostImage = null;
   openModal('모임 등록', `
@@ -2859,6 +3036,7 @@ function openMemberProfileModal(memberId){
   const m = state.members.find(x => x.id === memberId);
   if(!m) return;
   const me = currentMember();
+  if(me && me.id !== memberId && extProbation(me)){ showToast(`승인 후 ${EXT_PROBATION_DAYS}일간은 동문 정보를 볼 수 없어요`); return; }
 
   if(!me){
     openModal(maskName(m.name), `
@@ -2879,6 +3057,7 @@ function openMemberProfileModal(memberId){
     if(cs.state === 'accepted') contactHtml = `<div class="req-row"><span class="req-name">연락처</span><span class="req-sub">${maskPhone(m.phone)}</span></div>`;
     else if(cs.state === 'sent') contactHtml = `<button class="btn btn-ghost btn-block" disabled>연락처 요청됨</button>`;
     else if(cs.state === 'incoming') contactHtml = `<button class="btn btn-accent btn-block" onclick="respondRequest('${cs.reqId}', true); closeModal();">받은 요청 수락하기</button>`;
+    else if(cs.state === 'blocked') contactHtml = `<p class="helper">외부 회원은 연락처 요청 대신 <b>쪽지</b>로 연락할 수 있어요.</p>`;
     else contactHtml = `<button class="btn btn-ghost btn-block" onclick="requestContact('${memberId}'); closeModal();">연락처 요청</button>`;
   }
   const adminDetail = (isAdmin() || canManageMembers()) ? `
@@ -2894,7 +3073,15 @@ function openMemberProfileModal(memberId){
       <div class="req-row"><span class="req-sub">소개 동문</span><span class="req-name">${esc(m.refName || '-')} · ${esc(m.refBatch || '-')}회</span></div>
       <div class="req-row"><span class="req-sub">관계 / 목적</span><span class="req-name">${esc(m.extRelation || '-')} / ${esc(m.extPurpose || '-')}</span></div>
       <div class="req-row"><span class="req-sub">활동 계획</span><span class="req-name" style="white-space:pre-wrap;">${esc(m.extDetail || '-')}</span></div>
-      <div class="req-row"><span class="req-sub">승인</span><span class="req-name">${esc(m.approvedAt || '-')} · ${esc(m.approvedBy || '-')}</span></div>` : ''}
+      <div class="req-row"><span class="req-sub">승인</span><span class="req-name">${esc(m.approvedAt || '-')} · ${esc(m.approvedBy || '-')}</span></div>
+      <div class="req-row"><span class="req-sub">서약</span><span class="req-name">${m.pledgeAt ? new Date(m.pledgeAt).toLocaleDateString('ko-KR') + ' (' + esc(m.pledgeVer || '') + ')' : '(기록 없음)'}</span></div>
+      <div class="req-row"><span class="req-sub">소개 동문 앱 확인</span><span class="req-name">${m.refConfirm === 'yes' ? '확인함' : (m.refConfirm === 'no' ? '모른다고 답함' : '기록 없음')}</span></div>
+      <div class="req-row"><span class="req-sub">이용 기간</span><span class="req-name">~ ${extExpiryDate(m)} (${extDaysLeft(m) <= 0 ? '만료' : extDaysLeft(m) + '일 남음'}) · ${m.extFull ? '열람 확대됨' : (extProbation(m) ? '수습 ' + (EXT_PROBATION_DAYS - daysSince(m.approvedAt)) + '일 남음' : '수습 끝')}</span></div>` : ''}
+      ${m.suspended ? `<div class="req-row"><span class="req-sub">상태</span><span class="req-name" style="color:#B91C1C;">⏸ 정지됨 · ${esc(m.suspendReason || '-')}</span></div>` : ''}
+      ${(canManageMembers() && m.role !== 'admin' && me && me.id !== m.id) ? `<div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+        <button class="btn ${m.suspended ? 'btn-accent' : 'btn-ghost'} btn-sm" onclick="toggleSuspend('${m.id}')">${m.suspended ? '정지 해제' : '⏸ 일시 정지'}</button>
+        ${isExternal(m) ? `<button class="btn btn-ghost btn-sm" onclick="renewExternal('${m.id}')">1년 연장(재승인)</button><button class="btn btn-ghost btn-sm" onclick="toggleExtFull('${m.id}')">${m.extFull ? '열람 제한으로' : '열람 확대'}</button>` : ''}
+      </div>` : ''}
     </div>
   ` : '';
   const editOthersBtn = (canEditOthersInfo() && me && me.id !== memberId) ? `<button class="btn btn-ghost btn-block" onclick="openEditProfileModal('${memberId}')">이 동문 정보 수정</button>` : '';
@@ -2917,6 +3104,7 @@ function openMemberProfileModal(memberId){
 }
 function openPostModal(){
   if(!requireWritePermission('feed')) return;
+  if(extNoSales('소식 작성')) return;
   pendingPostImage = null;
   openModal('소식 남기기', `
     <div class="field"><label>제목</label><input id="postTitle" placeholder="예: 8월 동문 모임 후기"></div>
@@ -3007,6 +3195,7 @@ function dealPriceText(opts){
 function dealItemsText(items){ return (items || []).map(it => `${it.n} × ${it.q}`).join(', '); }
 function openDealModal(){
   if(!requireLogin()) return;
+  if(extNoSales('동문장터 등록')) return;
   pendingPostImage = null;
   const me = currentMember();
   const dl = new Date(); dl.setDate(dl.getDate() + 14);
@@ -4031,6 +4220,11 @@ function entryBoxHtml(nid, g, items){
     </div>`;
 }
 function renderEntryBoxes(nid){
+  { const _me = currentMember();
+    if(_me && extProbation(_me)){
+      document.querySelectorAll(`.entries-box[data-nid="${nid}"]`).forEach(b => { b.innerHTML = `<div class="card" style="margin-top:12px;"><p style="margin:0; font-weight:700;">🔒 업체 명단은 승인 후 ${EXT_PROBATION_DAYS}일 뒤부터 볼 수 있어요</p></div>`; });
+      return;
+    } }
   const all = entryStore[nid] || [];
   const admin = isAdmin();
   const gOf = e => groupOf(e) || '미분류';
@@ -4256,6 +4450,7 @@ function myEntryCount(nid){
 }
 function openEntryModal(nid, group){
   if(!requireLogin()) return;
+  if(extNoSales('업체 등록')) return;
   window._entryGroup = group && ENTRY_GROUPS.includes(group) ? group : '';
   const me = currentMember();
   const mine = myEntryCount(nid);
@@ -5279,6 +5474,10 @@ function sendMsg(otherId){
   if(!text){ showToast('내용을 입력해주세요'); return; }
   if(text.length > MSG_MAX){ showToast(`${MSG_MAX}자 이내로 써주세요`); return; }
   if(!state.members.find(m => m.id === otherId) || otherId === me.id) return;
+  if(isExternal(me)){
+    const t0 = new Date(); t0.setHours(0,0,0,0);
+    if(msgOut.filter(x => x.fromId === me.id && (x.createdAt || 0) >= t0.getTime()).length >= EXT_MSG_DAILY){ showToast(`외부 회원은 쪽지를 하루 ${EXT_MSG_DAILY}건까지 보낼 수 있어요`); return; }
+  }
   const id = uid();
   inp.value = '';
   db.collection('messages').doc(id).set({ id, fromId: me.id, toId: otherId, text, createdAt: Date.now(), readAt: null })
@@ -5304,6 +5503,8 @@ function onMemberSearch(v){
   if(el) el.innerHTML = renderMemberList();
 }
 function renderMembersTab(){
+  { const _me = currentMember();
+    if(_me && extProbation(_me)) return `<div class="card" style="margin-top:12px;"><h3>🔒 동문 명단은 승인 후 ${EXT_PROBATION_DAYS}일 뒤부터 열려요</h3><p class="meetup-meta" style="line-height:1.7;">외부 회원은 처음 ${EXT_PROBATION_DAYS}일 동안 일정·공지·소식 중심으로 이용하실 수 있어요.<br>남은 기간: ${EXT_PROBATION_DAYS - daysSince(_me.approvedAt)}일</p></div>`; }
   const admin = isAdmin();
   const manage = canManageMembers();
   const thisMonth = ymd(new Date()).slice(0,7);
@@ -5352,6 +5553,7 @@ function renderMembersTab(){
     <button class="btn btn-ghost btn-block" onclick="toggleFeature('deals')">🛍 동문장터 ${state.features && state.features.deals ? '끄기 (현재 켜짐)' : '켜기 (현재 꺼짐)'}</button>
     <button class="btn btn-accent btn-block" onclick="openStatsModal()">📈 이용 통계 (방문·조회수·회원별)</button>
     <button class="btn btn-ghost btn-block" onclick="openActivityLogModal()">🗒 관리자 활동 로그 보기</button>
+    ${canManageMembers() ? `<button class="btn ${state.members.some(m => m.suspended) ? 'btn-accent' : 'btn-ghost'} btn-block" onclick="openStatusModal()">⏸ 정지·만료 관리 (정지 ${state.members.filter(m => m.suspended).length} · 외부 만료임박 ${state.members.filter(m => isExternal(m) && !m.suspended && extDaysLeft(m) <= 30).length})</button>` : ''}
     <button class="btn btn-accent btn-block" onclick="openTrashModal()">🗑 휴지통 · 삭제한 항목 복원 (${TRASH_DAYS}일 보관)</button>
     <button class="btn btn-ghost btn-block" onclick="openReportsModal()">🚩 신고 내역 보기${state.reports && state.reports.filter(r=>!r.resolved).length ? ` (${state.reports.filter(r=>!r.resolved).length})` : ''}</button>
     ` : ''}
@@ -5479,6 +5681,7 @@ async function removeMember(id, skipConfirm){
   saveMembers(); saveMeetups();
   logActivity('동문 제외', m.name);
   renderAll();
+  if(isExternal(m)) notifyReferrer(m, '제외');
   showUndoToast('동문을 제외했어요', async () => {
     state.members = arrRestore(state.members, saved);
     state.meetups.forEach(mt => { if(partSaved[mt.id]) mt.participants = (mt.participants || []).concat(partSaved[mt.id]); });
@@ -5555,6 +5758,8 @@ function renderMyTab(){
       </div>
     ` : ''}
 
+    ${extStatusCardHtml(me)}
+
     ${incoming.length ? `
       <div class="section-title">받은 연락처 요청 (${incoming.length})</div>
       <div class="card" style="padding:4px 16px;">
@@ -5603,6 +5808,7 @@ function renderMyTab(){
    전체 렌더
 --------------------------------------------------------- */
 function renderAll(){
+  enforceMemberStatus();
   renderSessionChip();
   renderTabs();
   renderApp();
